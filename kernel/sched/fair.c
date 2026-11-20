@@ -40,6 +40,9 @@
 #include <trace/events/sched.h>
 
 #include <linux/ktime.h>
+#include <linux/sysctl.h>
+#include <linux/init.h>
+#include <linux/atomic.h>
 
 #include "sched.h"
 
@@ -7131,6 +7134,205 @@ static inline int migrate_degrades_locality(struct task_struct *p,
 #endif
 #endif  // JC_SCHED_REPLACE
 
+#if defined(CONFIG_JC_SCHED_TOGGLE) && !defined(CONFIG_JC_SCHED_REPLACE) && defined(CONFIG_SCHED_SMT)
+#define JC_SCHED_GUARD 1
+/*
+ * Guard on the ML decision.
+ *
+ * It looks for one specific failure of the model: the balancer wants to pull
+ * a waiting thread across sockets onto an idle CPU, the thread sits on a
+ * doubled-up core (every hardware thread of that core is busy), the
+ * destination socket still has completely idle cores, the stock rule in
+ * can_migrate_task() would say yes, and the model said no.
+ *
+ * /proc/sys/kernel/jc_sched_guard_mode
+ *	0  off (the model's answer is used as is)
+ *	1  count these refusals, change nothing
+ *	2  count them and answer yes instead
+ * /proc/sys/kernel/jc_sched_guard_min_idle_cores
+ *	completely idle cores the destination socket must have (default 2)
+ * /proc/sys/kernel/jc_sched_guard_hits, jc_sched_guard_fixed
+ *	refusals seen, and answers changed, since boot (read-only)
+ */
+static int jc_sched_guard_mode;
+static int jc_sched_guard_min_idle_cores = 2;
+static atomic_long_t jc_sched_guard_hits = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_fixed = ATOMIC_LONG_INIT(0);
+
+/* Is every hardware thread of this CPU's core busy? */
+static bool jc_guard_core_busy(int cpu)
+{
+	int sibling;
+
+	for_each_cpu(sibling, cpu_smt_mask(cpu)) {
+		if (idle_cpu(sibling))
+			return false;
+	}
+	return true;
+}
+
+/* Count completely idle cores on a node, stopping once there are enough. */
+static int jc_guard_idle_cores(int nid, int dst_cpu, int enough)
+{
+	int cpu, sibling, found = 0;
+
+	for_each_cpu(cpu, cpumask_of_node(nid)) {
+		bool idle = true;
+
+		/* visit each core once, through its first hardware thread */
+		if (cpu != cpumask_first(cpu_smt_mask(cpu)))
+			continue;
+
+		for_each_cpu(sibling, cpu_smt_mask(cpu)) {
+			/*
+			 * The CPU doing the pull counts as idle: during a
+			 * newly-idle balance it is still switching out.
+			 */
+			if (sibling != dst_cpu && !idle_cpu(sibling)) {
+				idle = false;
+				break;
+			}
+		}
+		if (idle && ++found >= enough)
+			break;
+	}
+	return found;
+}
+
+/*
+ * Does this refusal by the model match the pattern? Called when the model
+ * has said no, with env->src_rq->lock held, like can_migrate_task().
+ *
+ * Returns a positive code when the refusal matches the pattern:
+ *	 1  the stock rule allows the move because the task is neither
+ *	    cache-hot nor losing NUMA locality
+ *	 2  the stock rule allows it only because the balancer has already
+ *	    failed more than cache_nice_tries times
+ * and a negative code naming the first test that failed when it does not:
+ *	-1  source and destination CPU are on the same socket
+ *	-2  the destination CPU is not idle
+ *	-3  the thread's core is not doubled up
+ *	-4  the destination socket has too few completely idle cores
+ *	-5  the stock rule would refuse the move as well
+ *
+ * Not static and kept out of line, with the task's pid and both CPUs as
+ * arguments, so that the compiler leaves its name and arguments alone and a
+ * tracer can log every call and its result.
+ */
+noinline int jc_sched_guard_match(struct task_struct *p, struct lb_env *env,
+				  int pid, int src_cpu, int dst_cpu);
+noinline int jc_sched_guard_match(struct task_struct *p, struct lb_env *env,
+				  int pid, int src_cpu, int dst_cpu)
+{
+	int src_nid = cpu_to_node(src_cpu);
+	int dst_nid = cpu_to_node(dst_cpu);
+	int min_idle = READ_ONCE(jc_sched_guard_min_idle_cores);
+	int tsk_cache_hot;
+
+	if (src_nid == dst_nid)
+		return -1;
+
+	if (env->idle == CPU_NOT_IDLE)
+		return -2;
+
+	if (!jc_guard_core_busy(src_cpu))
+		return -3;
+
+	if (jc_guard_idle_cores(dst_nid, dst_cpu, min_idle) < min_idle)
+		return -4;
+
+	/* the stock rule, as in can_migrate_task() below */
+	tsk_cache_hot = migrate_degrades_locality(p, env);
+	if (tsk_cache_hot == -1)
+		tsk_cache_hot = task_hot(p, env);
+	if (tsk_cache_hot <= 0)
+		return 1;
+	if (env->sd->nr_balance_failed > env->sd->cache_nice_tries)
+		return 2;
+	return -5;
+}
+
+/* Called when the model has said no. Returns 1 to move the task after all. */
+static int jc_sched_guard(struct task_struct *p, struct lb_env *env, int mode)
+{
+	if (jc_sched_guard_match(p, env, task_pid_nr(p), env->src_cpu,
+				 env->dst_cpu) <= 0)
+		return 0;
+
+	atomic_long_inc(&jc_sched_guard_hits);
+	if (mode < 2)
+		return 0;
+
+	atomic_long_inc(&jc_sched_guard_fixed);
+	return 1;
+}
+
+static int jc_guard_zero;
+static int jc_guard_one = 1;
+static int jc_guard_two = 2;
+static int jc_guard_max_cores = 1024;
+
+static int jc_guard_counter_handler(struct ctl_table *table, int write,
+				    void __user *buffer, size_t *lenp,
+				    loff_t *ppos)
+{
+	struct ctl_table tmp = *table;
+	unsigned long value;
+
+	if (write)
+		return -EPERM;
+
+	value = atomic_long_read((atomic_long_t *)table->data);
+	tmp.data = &value;
+	tmp.maxlen = sizeof(value);
+	return proc_doulongvec_minmax(&tmp, 0, buffer, lenp, ppos);
+}
+
+static struct ctl_table jc_guard_table[] = {
+	{
+		.procname	= "jc_sched_guard_mode",
+		.data		= &jc_sched_guard_mode,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_two,
+	},
+	{
+		.procname	= "jc_sched_guard_min_idle_cores",
+		.data		= &jc_sched_guard_min_idle_cores,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_one,
+		.extra2		= &jc_guard_max_cores,
+	},
+	{
+		.procname	= "jc_sched_guard_hits",
+		.data		= &jc_sched_guard_hits,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_fixed",
+		.data		= &jc_sched_guard_fixed,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{ }
+};
+
+static int __init jc_guard_sysctl_init(void)
+{
+	if (!register_sysctl("kernel", jc_guard_table))
+		pr_warn("jc_sched: could not register the guard sysctls\n");
+	return 0;
+}
+late_initcall(jc_guard_sysctl_init);
+#endif /* JC_SCHED_GUARD */
+
 /*
  * can_migrate_task - may task p from runqueue rq be migrated to this_cpu?
  */
@@ -7205,8 +7407,19 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 #else
 
 #ifdef CONFIG_JC_SCHED_TOGGLE
+#ifdef JC_SCHED_GUARD
+    if (is_jc_sched) {
+        int jc_ret = should_migrate_task(p, env);
+        int jc_guard_mode = READ_ONCE(jc_sched_guard_mode);
+
+        if (!jc_ret && jc_guard_mode)
+            jc_ret = jc_sched_guard(p, env, jc_guard_mode);
+        return jc_ret;
+    }
+#else
     if (is_jc_sched)
         return should_migrate_task(p, env);
+#endif
     if (READ_ONCE(jc_sched_log_next_normal_decision)) {
         WRITE_ONCE(jc_sched_log_next_normal_decision, 0);
         pr_info("jc_sched: normal scheduler path active reason=%s src_cpu=%d dst_cpu=%d pid=%d comm=%s\n",
