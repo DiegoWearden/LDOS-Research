@@ -7150,7 +7150,8 @@ static inline int migrate_degrades_locality(struct task_struct *p,
  *	1  count these refusals, change nothing
  *	2  count them and answer yes instead
  * /proc/sys/kernel/jc_sched_guard_min_idle_cores
- *	completely idle cores the destination socket must have (default 2)
+ *	completely idle cores the destination socket must have (default 2);
+ *	0 drops this test, so that the stock rule alone decides
  * /proc/sys/kernel/jc_sched_guard_hits, jc_sched_guard_fixed
  *	refusals seen, and answers changed, since boot (read-only)
  */
@@ -7238,7 +7239,8 @@ noinline int jc_sched_guard_match(struct task_struct *p, struct lb_env *env,
 	if (!jc_guard_core_busy(src_cpu))
 		return -3;
 
-	if (jc_guard_idle_cores(dst_nid, dst_cpu, min_idle) < min_idle)
+	if (min_idle > 0 &&
+	    jc_guard_idle_cores(dst_nid, dst_cpu, min_idle) < min_idle)
 		return -4;
 
 	/* the stock rule, as in can_migrate_task() below */
@@ -7268,7 +7270,6 @@ static int jc_sched_guard(struct task_struct *p, struct lb_env *env, int mode)
 }
 
 static int jc_guard_zero;
-static int jc_guard_one = 1;
 static int jc_guard_two = 2;
 static int jc_guard_max_cores = 1024;
 
@@ -7304,7 +7305,7 @@ static struct ctl_table jc_guard_table[] = {
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
-		.extra1		= &jc_guard_one,
+		.extra1		= &jc_guard_zero,
 		.extra2		= &jc_guard_max_cores,
 	},
 	{
