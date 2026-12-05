@@ -1738,6 +1738,11 @@ static bool numa_has_capacity(struct task_numa_env *env)
 	return false;
 }
 
+#if defined(CONFIG_JC_SCHED_TOGGLE) && !defined(CONFIG_JC_SCHED_REPLACE) && defined(CONFIG_SCHED_SMT)
+/* the guard on the memory placement's own moves, see "Guard on the ML decision" below */
+static int jc_sched_guard_numa_move(struct task_struct *p, int src_cpu, int dst_cpu);
+#endif
+
 static int task_numa_migrate(struct task_struct *p)
 {
 	struct task_numa_env env = {
@@ -1851,6 +1856,16 @@ static int task_numa_migrate(struct task_struct *p)
 	/* No better CPU than the current one was found. */
 	if (env.best_cpu == -1)
 		return -EAGAIN;
+
+#if defined(CONFIG_JC_SCHED_TOGGLE) && !defined(CONFIG_JC_SCHED_REPLACE) && defined(CONFIG_SCHED_SMT)
+	/*
+	 * A move of this thread alone (not a trade of two threads, which leaves
+	 * every core as busy as it was): is it worth more than it costs?
+	 */
+	if (env.best_task == NULL &&
+	    !jc_sched_guard_numa_move(p, env.src_cpu, env.best_cpu))
+		return -EAGAIN;
+#endif
 
 	/*
 	 * Reset the scan period if the task is being rescheduled on an
@@ -7152,11 +7167,182 @@ static inline int migrate_degrades_locality(struct task_struct *p,
  * /proc/sys/kernel/jc_sched_guard_min_idle_cores
  *	completely idle cores the destination socket must have (default 2);
  *	0 drops this test, so that the stock rule alone decides
+ * /proc/sys/kernel/jc_sched_guard_hold_us
+ *	0 (default): the last test is the stock rule, as described above.
+ *	N > 0: the stock rule is not asked. The last test is instead that the
+ *	thread has spent at least N microseconds sharing its core since it
+ *	came to this CPU, counted over the stretches between two refusals in
+ *	a row at which the first tests held (see jc_guard_held_us()). N is
+ *	meant to be the time after which the sharing has cost more than one
+ *	move would: (cost of a move) / (1 + r - 2s), with s the speed of a
+ *	thread that shares its core and r its speed with its memory on the
+ *	other socket.
+ * /proc/sys/kernel/jc_sched_guard_plain  (patch v7: the earlier conditions
+ * without the stock rule)
+ *	0 (default): as before. 1: the three conditions alone decide, the first
+ *	time they hold: the thread sits on a doubled-up core, the move is across
+ *	sockets onto an idle CPU, and the destination socket has the completely
+ *	idle cores asked for (jc_sched_guard_min_idle_cores). Neither the stock
+ *	rule nor a time is asked. Used when the loss account is off.
+ * /proc/sys/kernel/jc_sched_guard_cost_us
+ *	0 (default): off. C > 0: the loss account. Neither the stock rule nor
+ *	jc_sched_guard_hold_us is used. For every thread the work lost by
+ *	leaving it on a shared core is added up, and a refusal is wrong once
+ *	that loss exceeds C, the cost of one move in microseconds of work:
+ *	  loss += (time the thread shared its core) * gain
+ *	  gain  = f * (1 - s) * (1 + r) - s * (1 - r)
+ *	with s the speed of a thread of this program when it shares a core,
+ *	r its speed with its memory on the other socket, and f how free the
+ *	best core of the other socket has been lately (1 = unused). With f = 1
+ *	the gain is 1 + r - 2s. s and r come per program from a watcher
+ *	(jc_sched_guard_prog_set); a program without an entry is left alone.
+ * /proc/sys/kernel/jc_sched_guard_prog_set
+ *	write "tgid A B" or "tgid A B S flags": for the threads of that
+ *	program A = 1000 (1-s)(1+r), B = 1000 s (1-r) and S = 1000 s (0 = not
+ *	given). flags: 1 = a thread that shares its core may be moved (without
+ *	it, or with A = 0, moving never pays for the program). The last 256
+ *	programs written are kept.
+ * /proc/sys/kernel/jc_sched_guard_r_milli
+ *	1000 r with r the machine's worst case (local over remote memory access
+ *	time). Needed by the rules of patch v7 below; 0 (default) = those rules
+ *	are off.
+ * One judgement for every decision, whether it is a refusal or an approval:
+ * is the move worth more than it costs?
+ *   - the thread has already lost more by staying than a move costs (its loss
+ *     account has reached C): the move is worth it, "no" is the wrong answer;
+ *   - the move gains nothing (the thread has a core to itself, or no core of
+ *     the other socket is free enough for its program): "yes" is the wrong
+ *     answer;
+ *   - in between (it gains something each second, but that has not added up
+ *     to the cost yet) either answer stands.
+ * /proc/sys/kernel/jc_sched_guard_approval
+ *	0 (default): approvals are not judged. 1: count the wrong ones.
+ *	2: count them and refuse them. Judged are moves across sockets that
+ *	take a thread off the node its memory is on, of a thread that does not
+ *	wait for its CPU. Approvals in the "in between" case are counted as
+ *	early and never refused.
+ * /proc/sys/kernel/jc_sched_guard_rules  (patch v7; default 0 = as before)
+ *	More approvals are judged, with the same question: what does the move
+ *	change, in units of one thread's speed (jc_guard_net())?
+ *	  the thread's speed on the best core of the other socket
+ *	  - what the thread already on that core loses
+ *	  - the thread's speed where it is (less the share of its time it waits)
+ *	  + what the thread it leaves behind on its core gains
+ *	bit 0 (1): a thread that has a core to itself and does not wait, whose
+ *	    memory is not on the socket it leaves (so far not judged): wrong when
+ *	    the move gains nothing, for instance back to its memory onto a core
+ *	    that is busy.
+ *	bit 1 (2): a thread that waits for its CPU on a core that is otherwise
+ *	    free (so far not judged: "it waits, so it gains by moving"): wrong
+ *	    when the move loses more than its waiting costs it. A thread that
+ *	    waits a moment behind a short task loses almost nothing by staying.
+ *	Without readings for the program, s = 1 is taken (sharing costs nothing),
+ *	which is the assumption most in favour of the move.
+ * /proc/sys/kernel/jc_sched_guard_numa  (patch v7; default 0 = off)
+ *	The same judgement for the kernel's memory placement (task_numa_migrate),
+ *	as a guard of its own: 1 = count, 2 = count and refuse. Judged is the
+ *	move of one thread to another node (not a trade of two threads): wrong
+ *	when the thread has a core to itself and the move puts it on a busy one,
+ *	unless what it gains from its memory outweighs what the sharing costs,
+ *	for its program. Needs jc_sched_guard_r_milli; without readings for the
+ *	program the most that sharing can cost (s = 0.5) is taken.
+ * /proc/sys/kernel/jc_sched_guard_numa_rule  (patch v8; default 0 = as in v7)
+ *	Which moves of the memory placement jc_sched_guard_numa calls wrong.
+ *	0: the judgement above (wrong when the freest core over there is free
+ *	for no more than r of the time).
+ *	1: a thread that has a core to itself may not be moved to the busier
+ *	socket: the move is wrong when the socket it goes to is, or would
+ *	thereby become, busier than the socket it leaves. "Busy" is the use of
+ *	a socket's CPUs lately, from the averages the scheduler keeps; the
+ *	thread's own use is taken off the one side and added to the other.
+ *	Nothing is measured for this and no constant of the machine is needed.
+ *	Why (2026-12-01): with rule 0 a thread that the balancer guard had
+ *	just moved off a shared core was let back whenever some core of its
+ *	old socket had been used little lately, and the cores of a socket
+ *	that holds more busy threads than cores look like that whenever the
+ *	program's threads wait for each other. Two copies of a program then
+ *	stayed on one socket for minutes. A trade of two threads is still not
+ *	judged: it leaves both sockets as busy as they were.
+ *	2 (patch v10): a thread that has a core to itself may only be moved to
+ *	a socket that has a core nobody has been using: the move is wrong when
+ *	the freest core over there has been free for less than
+ *	jc_sched_guard_numa_free_milli / 1000 of the time lately. This is the
+ *	judgement of rule 0 with the limit r replaced by one that leaves no
+ *	room for a thread that only pauses: rule 1 turned out to fail the same
+ *	way as rule 0, because the threads that run with their memory far away
+ *	are the busiest ones, so the socket they were moved to looked busier.
+ * /proc/sys/kernel/jc_sched_guard_numa_free_milli  (patch v10; default 0)
+ *	The limit for rule 2, written by whoever switches it on. Meant value:
+ *	1000 - 1000 c / 1 s with c the cost of one move: a core counts as used
+ *	when something has run on it for at least the cost of a move per
+ *	second, which is how much sharing it takes for the balancer guard to
+ *	move a thread put there away again within a second, the longest the
+ *	memory placement waits before it tries once more.
+ * /proc/sys/kernel/jc_sched_guard_lead  (patch v9; default 0 = as before)
+ *	In which order wrong refusals are repaired when several threads have
+ *	one at the same time. 0: whichever the balancer asks about first.
+ *	1: one program at a time. A thread's move is put off (answer -8) while
+ *	another program that also has a thread sharing a core on this socket
+ *	already has more threads on the other socket (with equal numbers: the
+ *	program started first). Nothing changes in which refusals are wrong.
+ *	Why (2026-12-02): moved one at a time in no order, the threads of two
+ *	copies of a program went to the free socket half and half, each copy
+ *	then had most of its threads and its memory on the old socket, and the
+ *	kernel's memory placement kept taking the moved threads back there. It
+ *	took 45 s to 4 minutes until one copy happened to get its majority
+ *	across. Moved one program at a time, the first copy is across as a
+ *	whole after ten moves.
+ * /proc/sys/kernel/jc_sched_guard_deferred
+ *	how often a move was put off for that reason (read-only)
+ * /proc/sys/kernel/jc_sched_guard_yes_wait, jc_sched_guard_yes_busy,
+ * jc_sched_guard_numa_seen, jc_sched_guard_numa_bad, jc_sched_guard_numa_vetoed
+ *	approvals found wrong by rule bit 1 and by rule bit 0 (also counted in
+ *	jc_sched_guard_bad_yes); single moves of the memory placement looked at,
+ *	found wrong, refused (read-only)
+ * /proc/sys/kernel/jc_sched_guard_stock
+ *	0 (default): the guard only looks at the decisions of the ML model.
+ *	1: while the stock balancer decides, its decisions are judged too
+ *	(refusals with the loss account, approvals as above) and counted.
+ *	2: and the wrong ones are changed. For pointing the same guard at
+ *	another balancer than the model.
+ * /proc/sys/kernel/jc_sched_guard_bad_yes, jc_sched_guard_early_yes,
+ * jc_sched_guard_vetoed
+ *	approvals found wrong for certain, found early, and refused (read-only)
+ * /proc/sys/kernel/jc_sched_guard_rq_perf
+ *	read-only: per online CPU one line "cpu branches cycles stamp", the
+ *	two counters the balancer keeps per runqueue (rq->perf_count_1 and
+ *	rq->perf_count_0, see jc_rq_perf_update()) and the time in ns at which
+ *	it last read them. For the watcher, so that it needs no perf events of
+ *	its own: jc_rq_perf_update() reads its events from the softirq through
+ *	the perf context's mutex, and a user-space reader of hardware events
+ *	on the same CPUs can block that (two nodes hung that way on
+ *	2026-11-30).
  * /proc/sys/kernel/jc_sched_guard_hits, jc_sched_guard_fixed
  *	refusals seen, and answers changed, since boot (read-only)
  */
+static DEFINE_PER_CPU(u64, jc_rq_perf_stamp);
 static int jc_sched_guard_mode;
 static int jc_sched_guard_min_idle_cores = 2;
+static int jc_sched_guard_hold_us;
+static int jc_sched_guard_plain;
+static int jc_sched_guard_cost_us;
+static int jc_sched_guard_approval;
+static int jc_sched_guard_stock;
+static int jc_sched_guard_r_milli;
+static int jc_sched_guard_rules;
+static int jc_sched_guard_numa;
+static int jc_sched_guard_numa_rule;
+static int jc_sched_guard_numa_free_milli;
+static int jc_sched_guard_lead;
+static atomic_long_t jc_sched_guard_deferred = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_yes_wait = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_yes_busy = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_numa_seen = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_numa_bad = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_numa_vetoed = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_bad_yes = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_early_yes = ATOMIC_LONG_INIT(0);
+static atomic_long_t jc_sched_guard_vetoed = ATOMIC_LONG_INIT(0);
 static atomic_long_t jc_sched_guard_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t jc_sched_guard_fixed = ATOMIC_LONG_INIT(0);
 
@@ -7201,6 +7387,199 @@ static int jc_guard_idle_cores(int nid, int dst_cpu, int enough)
 }
 
 /*
+ * How long has a thread been sharing its core? One record per thread, in a
+ * small table indexed by pid (a thread that lands on a record of another one
+ * simply starts afresh).
+ *
+ * The time is counted between two refusals in a row of the same thread, on the
+ * same CPU, without a move in between (p->se.nr_migrations unchanged), at both
+ * of which the pattern's first tests held (jc_guard_held_us(.., true)). Of such
+ * a stretch only the part counts during which the other hardware thread of the
+ * core was busy, taken from that CPU's idle-time accounting. A refusal at which
+ * the thread's core was not doubled up, or the other socket had no idle core,
+ * ends the stretch without counting it (jc_guard_held_us(.., false)).
+ */
+#define JC_GUARD_HOLD_SLOTS 1024
+struct jc_guard_hold {
+	int pid;
+	int cpu;
+	bool last_ok;		/* the first tests held at the last refusal */
+	u64 nr_migrations;
+	u64 last_us;		/* time of the last refusal */
+	u64 sib_idle_us;	/* idle time of the other hardware thread then */
+	u64 shared_us;		/* time spent sharing the core so far */
+	u64 loss_us;		/* loss account: shared time times gain */
+	int last_gain;		/* gain (1/1000) at the last refusal */
+};
+static struct jc_guard_hold jc_guard_hold_tab[JC_GUARD_HOLD_SLOTS];
+static DEFINE_RAW_SPINLOCK(jc_guard_hold_lock);
+
+static u64 jc_guard_account(struct task_struct *p, int pid, int src_cpu,
+			    bool facts, int gain, bool want_loss)
+{
+	struct jc_guard_hold *h = &jc_guard_hold_tab[pid & (JC_GUARD_HOLD_SLOTS - 1)];
+	int cpu, sib = -1;
+	u64 now = ktime_to_us(ktime_get());
+	u64 idle = 0, held;
+	unsigned long flags;
+
+	for_each_cpu(cpu, cpu_smt_mask(src_cpu)) {
+		if (cpu != src_cpu) {
+			sib = cpu;
+			break;
+		}
+	}
+	if (sib >= 0)
+		idle = get_cpu_idle_time_us(sib, NULL);
+
+	raw_spin_lock_irqsave(&jc_guard_hold_lock, flags);
+	if (h->pid != pid || h->cpu != src_cpu ||
+	    h->nr_migrations != p->se.nr_migrations) {
+		h->pid = pid;
+		h->cpu = src_cpu;
+		h->nr_migrations = p->se.nr_migrations;
+		h->shared_us = 0;
+		h->loss_us = 0;
+	} else if (facts && h->last_ok && now > h->last_us) {
+		u64 span = now - h->last_us;
+		u64 sib_idle = 0;
+
+		/* without idle-time accounting the whole stretch counts */
+		if (sib >= 0 && idle != (u64)-1 && h->sib_idle_us != (u64)-1 &&
+		    idle > h->sib_idle_us)
+			sib_idle = idle - h->sib_idle_us;
+		if (sib_idle < span) {
+			/* the smaller gain of the two ends of the stretch */
+			int g = min(gain, h->last_gain);
+
+			h->shared_us += span - sib_idle;
+			if (g > 0)
+				h->loss_us += div_u64((span - sib_idle) * (u64)g, 1000);
+		}
+	}
+	h->last_ok = facts;
+	h->last_us = now;
+	h->sib_idle_us = idle;
+	h->last_gain = gain;
+	held = want_loss ? h->loss_us : h->shared_us;
+	raw_spin_unlock_irqrestore(&jc_guard_hold_lock, flags);
+
+	return held;
+}
+
+static u64 jc_guard_held_us(struct task_struct *p, int pid, int src_cpu,
+			    bool facts)
+{
+	return jc_guard_account(p, pid, src_cpu, facts, 0, false);
+}
+
+/* What the watcher has read for a program (thread group): A, B, S, flags above. */
+#define JC_GUARD_PROG_SLOTS 256
+struct jc_guard_prog {
+	int tgid;
+	int a;
+	int b;
+	int s;
+	int flags;
+};
+static struct jc_guard_prog jc_guard_prog_tab[JC_GUARD_PROG_SLOTS];
+static int jc_guard_prog_next;
+static DEFINE_RAW_SPINLOCK(jc_guard_prog_lock);
+static int jc_guard_prog_set[5];
+
+/* Returns the program's flags, or -1 when the watcher has given no readings. */
+static int jc_guard_prog_of(struct task_struct *p, int *a, int *b, int *s)
+{
+	unsigned long flags;
+	int found = -1;
+	int i;
+
+	raw_spin_lock_irqsave(&jc_guard_prog_lock, flags);
+	for (i = 0; i < JC_GUARD_PROG_SLOTS; i++) {
+		if (jc_guard_prog_tab[i].tgid == p->tgid) {
+			*a = jc_guard_prog_tab[i].a;
+			*b = jc_guard_prog_tab[i].b;
+			*s = jc_guard_prog_tab[i].s;
+			found = jc_guard_prog_tab[i].flags;
+			break;
+		}
+	}
+	raw_spin_unlock_irqrestore(&jc_guard_prog_lock, flags);
+	return found;
+}
+
+/*
+ * How free is the best core of a node, in 1/1000? 1000 is a core none of
+ * whose hardware threads has been used lately, 0 one that is fully used. From
+ * the utilisation averages the scheduler keeps per CPU.
+ */
+static int jc_guard_best_core(int nid)
+{
+	int cpu, sibling, best = 0;
+
+	for_each_cpu(cpu, cpumask_of_node(nid)) {
+		unsigned long used = 0;
+
+		if (cpu != cpumask_first(cpu_smt_mask(cpu)))
+			continue;
+		for_each_cpu(sibling, cpu_smt_mask(cpu))
+			used += READ_ONCE(cpu_rq(sibling)->cfs.avg.util_avg);
+		if (used < 1024 && (int)((1024 - used) * 1000 / 1024) > best)
+			best = (1024 - used) * 1000 / 1024;
+	}
+	return best;
+}
+
+/* How many CPUs of a node are running a thread of this program right now? */
+static int jc_guard_on_node(struct mm_struct *mm, int nid)
+{
+	int cpu, n = 0;
+
+	for_each_cpu(cpu, cpumask_of_node(nid)) {
+		struct task_struct *t = task_rcu_dereference(&cpu_rq(cpu)->curr);
+
+		if (t && t->mm == mm)
+			n++;
+	}
+	return n;
+}
+
+/*
+ * Several threads can have a wrong refusal at the same time. Is it this
+ * thread's turn (jc_sched_guard_lead)? Not while another program has a thread
+ * sharing a core on this node, could go to the other node as well, and is
+ * further along: it has more threads over there already, or as many and was
+ * started first.
+ */
+static bool jc_guard_goes_first(struct task_struct *p, int src_nid, int dst_nid)
+{
+	bool first = true;
+	int cpu, own;
+
+	if (!p->mm)
+		return true;
+	rcu_read_lock();
+	own = jc_guard_on_node(p->mm, dst_nid);
+	for_each_cpu(cpu, cpumask_of_node(src_nid)) {
+		struct task_struct *t = task_rcu_dereference(&cpu_rq(cpu)->curr);
+		int theirs;
+
+		if (!t || !t->mm || t->mm == p->mm)
+			continue;
+		if (!jc_guard_core_busy(cpu) ||
+		    !cpumask_intersects(&t->cpus_allowed, cpumask_of_node(dst_nid)))
+			continue;
+		theirs = jc_guard_on_node(t->mm, dst_nid);
+		if (theirs > own || (theirs == own && t->tgid < p->tgid)) {
+			first = false;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return first;
+}
+
+/*
  * Does this refusal by the model match the pattern? Called when the model
  * has said no, with env->src_rq->lock held, like can_migrate_task().
  *
@@ -7209,12 +7588,24 @@ static int jc_guard_idle_cores(int nid, int dst_cpu, int enough)
  *	    cache-hot nor losing NUMA locality
  *	 2  the stock rule allows it only because the balancer has already
  *	    failed more than cache_nice_tries times
+ *	 3  (jc_sched_guard_hold_us > 0) the thread has shared its core for at
+ *	    least that long; (jc_sched_guard_cost_us > 0) the loss account of
+ *	    the thread has reached the cost of a move
+ *	 4  (jc_sched_guard_plain) the three conditions hold; nothing else is
+ *	    asked
  * and a negative code naming the first test that failed when it does not:
  *	-1  source and destination CPU are on the same socket
  *	-2  the destination CPU is not idle
  *	-3  the thread's core is not doubled up
  *	-4  the destination socket has too few completely idle cores
  *	-5  the stock rule would refuse the move as well
+ *	-6  (jc_sched_guard_hold_us > 0) the thread has not shared its core
+ *	    for that long yet; (cost) its loss account is below the cost
+ *	-7  (cost) the watcher has given no readings for this program yet
+ *	-8  (jc_sched_guard_lead) the refusal is wrong, but the threads of
+ *	    another program are moved first
+ * With the loss account -4 means: no core of the other socket is free enough
+ * for the move to gain anything.
  *
  * Not static and kept out of line, with the task's pid and both CPUs as
  * arguments, so that the compiler leaves its name and arguments alone and a
@@ -7228,6 +7619,8 @@ noinline int jc_sched_guard_match(struct task_struct *p, struct lb_env *env,
 	int src_nid = cpu_to_node(src_cpu);
 	int dst_nid = cpu_to_node(dst_cpu);
 	int min_idle = READ_ONCE(jc_sched_guard_min_idle_cores);
+	int hold_us = READ_ONCE(jc_sched_guard_hold_us);
+	int cost_us = READ_ONCE(jc_sched_guard_cost_us);
 	int tsk_cache_hot;
 
 	if (src_nid == dst_nid)
@@ -7236,12 +7629,57 @@ noinline int jc_sched_guard_match(struct task_struct *p, struct lb_env *env,
 	if (env->idle == CPU_NOT_IDLE)
 		return -2;
 
-	if (!jc_guard_core_busy(src_cpu))
+	if (cost_us > 0) {
+		int a = 0, b = 0, s = 0, gain;
+		int prog = jc_guard_prog_of(p, &a, &b, &s);
+
+		if (prog < 0)
+			return -7;
+		if (!jc_guard_core_busy(src_cpu)) {
+			jc_guard_account(p, pid, src_cpu, false, 0, true);
+			return -3;
+		}
+		gain = (prog & 1) ? jc_guard_best_core(dst_nid) * a / 1000 - b : 0;
+		if (gain <= 0) {
+			jc_guard_account(p, pid, src_cpu, false, 0, true);
+			return -4;
+		}
+		return jc_guard_account(p, pid, src_cpu, true, gain, true) >=
+		       cost_us ? 3 : -6;
+	}
+
+	if (!jc_guard_core_busy(src_cpu)) {
+		if (hold_us > 0)
+			jc_guard_held_us(p, pid, src_cpu, false);
 		return -3;
+	}
 
 	if (min_idle > 0 &&
-	    jc_guard_idle_cores(dst_nid, dst_cpu, min_idle) < min_idle)
+	    jc_guard_idle_cores(dst_nid, dst_cpu, min_idle) < min_idle) {
+		if (hold_us > 0)
+			jc_guard_held_us(p, pid, src_cpu, false);
 		return -4;
+	}
+
+	if (READ_ONCE(jc_sched_guard_plain)) {
+		if (READ_ONCE(jc_sched_guard_lead) &&
+		    !jc_guard_goes_first(p, src_nid, dst_nid)) {
+			atomic_long_inc(&jc_sched_guard_deferred);
+			return -8;
+		}
+		return 4;
+	}
+
+	if (hold_us > 0) {
+		if (jc_guard_held_us(p, pid, src_cpu, true) < hold_us)
+			return -6;
+		if (READ_ONCE(jc_sched_guard_lead) &&
+		    !jc_guard_goes_first(p, src_nid, dst_nid)) {
+			atomic_long_inc(&jc_sched_guard_deferred);
+			return -8;
+		}
+		return 3;
+	}
 
 	/* the stock rule, as in can_migrate_task() below */
 	tsk_cache_hot = migrate_degrades_locality(p, env);
@@ -7252,6 +7690,273 @@ noinline int jc_sched_guard_match(struct task_struct *p, struct lb_env *env,
 	if (env->sd->nr_balance_failed > env->sd->cache_nice_tries)
 		return 2;
 	return -5;
+}
+
+/* The loss account of a thread as it stands (nothing is added). */
+static u64 jc_guard_loss_now(struct task_struct *p, int pid, int src_cpu)
+{
+	struct jc_guard_hold *h = &jc_guard_hold_tab[pid & (JC_GUARD_HOLD_SLOTS - 1)];
+	unsigned long flags;
+	u64 loss = 0;
+
+	raw_spin_lock_irqsave(&jc_guard_hold_lock, flags);
+	if (h->pid == pid && h->cpu == src_cpu &&
+	    h->nr_migrations == p->se.nr_migrations)
+		loss = h->loss_us;
+	raw_spin_unlock_irqrestore(&jc_guard_hold_lock, flags);
+	return loss;
+}
+
+/*
+ * Of the time a thread wanted to run lately, the share it spent waiting for
+ * its CPU, in 1/1000. From the averages the scheduler keeps per thread:
+ * load_avg follows the time it was runnable (times its weight), util_avg the
+ * time it ran (1024 = all the time).
+ */
+static int jc_guard_wait_share(struct task_struct *p)
+{
+	long weight = se_weight(&p->se);
+	long runnable, ran;
+
+	if (weight <= 0)
+		return 0;
+	runnable = (long)READ_ONCE(p->se.avg.load_avg) * 1024 / weight;
+	ran = (long)READ_ONCE(p->se.avg.util_avg);
+	if (runnable <= 0 || ran >= runnable)
+		return 0;
+	return (int)((runnable - ran) * 1000 / runnable);
+}
+
+/*
+ * What a move to the other socket changes, in 1/1000 of one thread's full
+ * speed: the thread's speed on the best core over there, less what the thread
+ * already on that core loses, less the thread's speed where it is, plus what
+ * the thread it leaves behind on its core gains.
+ *	f	how free the best core over there is (1000 = unused)
+ *	s	speed of a thread of this program that shares its core
+ *	shares	the thread shares its core now
+ *	wait	share of its time the thread waits for its CPU now
+ *	m_after, m_before
+ *		its speed for where its memory is, after and before the move
+ *		(1000 = on the same socket)
+ * With shares, wait = 0, m_after = r and m_before = 1000 this is
+ * f (1-s)(1+r) - s (1-r), the gain of the loss account.
+ */
+static int jc_guard_net(int f, int s, bool shares, int wait, int m_after,
+			int m_before)
+{
+	int there = f + (1000 - f) * s / 1000;
+	int after = there * m_after / 1000 - (1000 - f) * (1000 - s) / 1000;
+	int before = (shares ? s : 1000) * (1000 - wait) / 1000 * m_before / 1000;
+
+	return after - before + (shares ? 1000 - s : 0);
+}
+
+/*
+ * Is this approval wrong? Called when the balancer in charge has said yes,
+ * with env->src_rq->lock held.
+ *
+ * Returns a positive code when it is:
+ *	 1  the thread has a core to itself and does not wait for its CPU, so
+ *	    the move gains nothing and takes it off its memory
+ *	 3  (loss account on) the thread shares its core, but no core of the
+ *	    other socket is free enough for the move to gain anything
+ *	 5  (rules bit 1) the thread waits for its CPU on a core that is
+ *	    otherwise free, and the move loses more than the waiting costs it
+ *	 6  (rules bit 0) the thread has a core to itself, does not wait, its
+ *	    memory is not on this socket, and the move gains nothing
+ *	 2  early (loss account on): the move gains something, but the thread's
+ *	    loss account is below the cost of a move; counted, never refused
+ * and a negative code when it is not, or cannot be judged:
+ *	-1  source and destination CPU are on the same socket
+ *	-2  the thread's memory is not known to be on the source socket
+ *	-3  the thread waits for its CPU behind another one
+ *	-4  the thread shares its core and the loss account is off, has no
+ *	    readings for its program, or has reached the cost
+ *
+ * Kept out of line with pid and CPUs as arguments, like jc_sched_guard_match.
+ */
+noinline int jc_sched_guard_yes_match(struct task_struct *p, struct lb_env *env,
+				      int pid, int src_cpu, int dst_cpu);
+noinline int jc_sched_guard_yes_match(struct task_struct *p, struct lb_env *env,
+				      int pid, int src_cpu, int dst_cpu)
+{
+	int src_nid = cpu_to_node(src_cpu);
+	int dst_nid = cpu_to_node(dst_cpu);
+	int cost_us = READ_ONCE(jc_sched_guard_cost_us);
+	int rules = READ_ONCE(jc_sched_guard_rules);
+	int r = READ_ONCE(jc_sched_guard_r_milli);
+	int a = 0, b = 0, s = 0, prog = -1;
+	bool waits, shares, mem_src, mem_dst;
+
+	if (src_nid == dst_nid)
+		return -1;
+
+#ifdef CONFIG_NUMA_BALANCING
+	mem_src = p->numa_preferred_nid == src_nid;
+	mem_dst = p->numa_preferred_nid == dst_nid;
+#else
+	return -2;
+#endif
+	waits = env->src_rq->cfs.h_nr_running > 1;
+	shares = jc_guard_core_busy(src_cpu);
+	if (cost_us > 0)
+		prog = jc_guard_prog_of(p, &a, &b, &s);
+
+	if (cost_us > 0 && r > 0 && rules && !shares) {
+		/* without readings: sharing costs nothing, in favour of the move */
+		int ss = (prog >= 0 && s > 0) ? s : 1000;
+		int f = jc_guard_best_core(dst_nid);
+
+		if ((rules & 2) && waits && !mem_dst &&
+		    jc_guard_net(f, ss, false, jc_guard_wait_share(p),
+				 mem_src ? r : 1000, 1000) <= 0)
+			return 5;
+		if ((rules & 1) && !waits && !mem_src &&
+		    jc_guard_net(f, ss, false, 0, 1000,
+				 mem_dst ? r : 1000) <= 0)
+			return 6;
+	}
+
+	if (!mem_src)
+		return -2;
+
+	if (waits)
+		return -3;
+
+	if (!shares)
+		return 1;
+
+	if (prog >= 0) {
+		if (!(prog & 1) ||
+		    jc_guard_best_core(dst_nid) * a / 1000 - b <= 0)
+			return 3;
+		if (jc_guard_loss_now(p, pid, src_cpu) < cost_us)
+			return 2;
+	}
+
+	return -4;
+}
+
+/* Called when the balancer in charge has said yes. Returns 0 to refuse. */
+static int jc_sched_guard_yes(struct task_struct *p, struct lb_env *env,
+			      int mode)
+{
+	int code = jc_sched_guard_yes_match(p, env, task_pid_nr(p),
+					    env->src_cpu, env->dst_cpu);
+
+	if (code <= 0)
+		return 1;
+	if (code == 2) {
+		atomic_long_inc(&jc_sched_guard_early_yes);
+		return 1;
+	}
+	atomic_long_inc(&jc_sched_guard_bad_yes);
+	if (code == 5)
+		atomic_long_inc(&jc_sched_guard_yes_wait);
+	else if (code == 6)
+		atomic_long_inc(&jc_sched_guard_yes_busy);
+	if (mode < 2)
+		return 1;
+	atomic_long_inc(&jc_sched_guard_vetoed);
+	return 0;
+}
+
+/*
+ * How busy have the CPUs of a node been lately, in 1/1024 of one CPU? The sum
+ * of the utilisation averages the scheduler keeps per CPU.
+ */
+static long jc_guard_node_used(int nid)
+{
+	long used = 0;
+	int cpu;
+
+	for_each_cpu(cpu, cpumask_of_node(nid))
+		used += min_t(long, READ_ONCE(cpu_rq(cpu)->cfs.avg.util_avg), 1024);
+	return used;
+}
+
+/*
+ * The same judgement for the kernel's memory placement: it wants to move the
+ * thread p, which is running on src_cpu, to dst_cpu on another node, closer to
+ * its memory. Kept out of line like the two above.
+ *
+ * Returns 7 when the move is wrong: the thread has a core to itself and would
+ * share one over there, and its program loses more by sharing than it gains
+ * from its memory. With jc_sched_guard_numa_rule = 1 it returns 8 instead,
+ * when the thread has a core to itself and the node it would go to is, or
+ * would become by the move, busier than the node it is on. With rule 2 it
+ * returns 9 when the thread has a core to itself and no core of the node it
+ * would go to has been unused lately.
+ * Negative when the move is not wrong, or cannot be judged:
+ *	-1  same node
+ *	-2  r has not been given (jc_sched_guard_r_milli is 0; rule 0 only)
+ *	-3  the thread shares its core already
+ *	-4  the move gains (rule 1: it goes to the socket that stays less busy)
+ * Without readings for the thread's program s = 0.5 is taken, the most that
+ * sharing a core can cost: nothing has to be measured for this guard to work.
+ */
+noinline int jc_sched_guard_numa_match(struct task_struct *p, int pid,
+				       int src_cpu, int dst_cpu);
+noinline int jc_sched_guard_numa_match(struct task_struct *p, int pid,
+				       int src_cpu, int dst_cpu)
+{
+	int dst_nid = cpu_to_node(dst_cpu);
+	int r = READ_ONCE(jc_sched_guard_r_milli);
+	int a = 0, b = 0, s = 0;
+
+	if (cpu_to_node(src_cpu) == dst_nid)
+		return -1;
+	if (READ_ONCE(jc_sched_guard_numa_rule) == 2) {
+		int limit = READ_ONCE(jc_sched_guard_numa_free_milli);
+
+		if (limit <= 0)
+			return -2;
+		if (jc_guard_core_busy(src_cpu))
+			return -3;
+		if (jc_guard_best_core(dst_nid) < limit)
+			return 9;
+		return -4;
+	}
+	if (READ_ONCE(jc_sched_guard_numa_rule)) {
+		long own = min_t(long, READ_ONCE(p->se.avg.util_avg), 1024);
+
+		if (jc_guard_core_busy(src_cpu))
+			return -3;
+		/* its own use leaves the one node and arrives on the other */
+		if (jc_guard_node_used(dst_nid) + own >
+		    jc_guard_node_used(cpu_to_node(src_cpu)) - own)
+			return 8;
+		return -4;
+	}
+	if (r <= 0)
+		return -2;
+	if (jc_guard_prog_of(p, &a, &b, &s) < 0 || s <= 0)
+		s = 500;
+	if (jc_guard_core_busy(src_cpu))
+		return -3;
+	/* its memory is local after the move and far (r) before it */
+	if (jc_guard_net(jc_guard_best_core(dst_nid), s, false, 0, 1000, r) <= 0)
+		return 7;
+	return -4;
+}
+
+/* Called before the memory placement moves one thread. Returns 0 to refuse. */
+static int jc_sched_guard_numa_move(struct task_struct *p, int src_cpu,
+				    int dst_cpu)
+{
+	int mode = READ_ONCE(jc_sched_guard_numa);
+
+	if (!mode)
+		return 1;
+	atomic_long_inc(&jc_sched_guard_numa_seen);
+	if (jc_sched_guard_numa_match(p, task_pid_nr(p), src_cpu, dst_cpu) <= 0)
+		return 1;
+	atomic_long_inc(&jc_sched_guard_numa_bad);
+	if (mode < 2)
+		return 1;
+	atomic_long_inc(&jc_sched_guard_numa_vetoed);
+	return 0;
 }
 
 /* Called when the model has said no. Returns 1 to move the task after all. */
@@ -7272,6 +7977,10 @@ static int jc_sched_guard(struct task_struct *p, struct lb_env *env, int mode)
 static int jc_guard_zero;
 static int jc_guard_two = 2;
 static int jc_guard_max_cores = 1024;
+static int jc_guard_one = 1;
+static int jc_guard_three = 3;
+static int jc_guard_thousand = 1000;
+static int jc_guard_max_hold_us = 60000000;
 
 static int jc_guard_counter_handler(struct ctl_table *table, int write,
 				    void __user *buffer, size_t *lenp,
@@ -7287,6 +7996,77 @@ static int jc_guard_counter_handler(struct ctl_table *table, int write,
 	tmp.data = &value;
 	tmp.maxlen = sizeof(value);
 	return proc_doulongvec_minmax(&tmp, 0, buffer, lenp, ppos);
+}
+
+static int jc_guard_prog_set_handler(struct ctl_table *table, int write,
+				     void __user *buffer, size_t *lenp,
+				     loff_t *ppos)
+{
+	struct ctl_table tmp = *table;
+	/* "tgid A B" leaves S not given (0) and the flags at "may be moved" */
+	int vals[5] = { 0, 0, 0, 0, 1 };
+	unsigned long flags;
+	int ret, i, slot = -1;
+
+	tmp.data = vals;
+	tmp.maxlen = sizeof(vals);
+	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+	if (vals[0] <= 0 || vals[1] < 0 || vals[2] < 0 || vals[1] > 2000 ||
+	    vals[2] > 1000 || vals[3] < 0 || vals[3] > 1000 || vals[4] < 0 ||
+	    vals[4] > 3)
+		return -EINVAL;
+
+	raw_spin_lock_irqsave(&jc_guard_prog_lock, flags);
+	for (i = 0; i < JC_GUARD_PROG_SLOTS; i++) {
+		if (jc_guard_prog_tab[i].tgid == vals[0]) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		slot = jc_guard_prog_next;
+		jc_guard_prog_next = (slot + 1) % JC_GUARD_PROG_SLOTS;
+	}
+	jc_guard_prog_tab[slot].tgid = vals[0];
+	jc_guard_prog_tab[slot].a = vals[1];
+	jc_guard_prog_tab[slot].b = vals[2];
+	jc_guard_prog_tab[slot].s = vals[3];
+	jc_guard_prog_tab[slot].flags = vals[4];
+	raw_spin_unlock_irqrestore(&jc_guard_prog_lock, flags);
+	return 0;
+}
+
+static int jc_guard_rq_perf_handler(struct ctl_table *table, int write,
+				    void __user *buffer, size_t *lenp,
+				    loff_t *ppos)
+{
+#ifdef CONFIG_JC_SCHED_PERF
+	struct ctl_table tmp = *table;
+	size_t size = 64 * num_online_cpus() + 64;
+	char *buf;
+	int cpu, len = 0, ret;
+
+	if (write)
+		return -EPERM;
+	buf = kmalloc(size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	buf[0] = 0;
+	for_each_online_cpu(cpu)
+		len += scnprintf(buf + len, size - len, "%d %llu %llu %llu\n",
+				 cpu, cpu_rq(cpu)->perf_count_1,
+				 cpu_rq(cpu)->perf_count_0,
+				 per_cpu(jc_rq_perf_stamp, cpu));
+	tmp.data = buf;
+	tmp.maxlen = size;
+	ret = proc_dostring(&tmp, 0, buffer, lenp, ppos);
+	kfree(buf);
+	return ret;
+#else
+	return -ENODEV;
+#endif
 }
 
 static struct ctl_table jc_guard_table[] = {
@@ -7307,6 +8087,181 @@ static struct ctl_table jc_guard_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &jc_guard_zero,
 		.extra2		= &jc_guard_max_cores,
+	},
+	{
+		.procname	= "jc_sched_guard_hold_us",
+		.data		= &jc_sched_guard_hold_us,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_max_hold_us,
+	},
+	{
+		.procname	= "jc_sched_guard_cost_us",
+		.data		= &jc_sched_guard_cost_us,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_max_hold_us,
+	},
+	{
+		.procname	= "jc_sched_guard_prog_set",
+		.data		= jc_guard_prog_set,
+		.maxlen		= sizeof(jc_guard_prog_set),
+		.mode		= 0644,
+		.proc_handler	= jc_guard_prog_set_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_approval",
+		.data		= &jc_sched_guard_approval,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_two,
+	},
+	{
+		.procname	= "jc_sched_guard_stock",
+		.data		= &jc_sched_guard_stock,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_two,
+	},
+	{
+		.procname	= "jc_sched_guard_plain",
+		.data		= &jc_sched_guard_plain,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_one,
+	},
+	{
+		.procname	= "jc_sched_guard_r_milli",
+		.data		= &jc_sched_guard_r_milli,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_thousand,
+	},
+	{
+		.procname	= "jc_sched_guard_rules",
+		.data		= &jc_sched_guard_rules,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_three,
+	},
+	{
+		.procname	= "jc_sched_guard_numa",
+		.data		= &jc_sched_guard_numa,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_two,
+	},
+	{
+		.procname	= "jc_sched_guard_numa_rule",
+		.data		= &jc_sched_guard_numa_rule,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_two,
+	},
+	{
+		.procname	= "jc_sched_guard_numa_free_milli",
+		.data		= &jc_sched_guard_numa_free_milli,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_thousand,
+	},
+	{
+		.procname	= "jc_sched_guard_lead",
+		.data		= &jc_sched_guard_lead,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &jc_guard_zero,
+		.extra2		= &jc_guard_one,
+	},
+	{
+		.procname	= "jc_sched_guard_deferred",
+		.data		= &jc_sched_guard_deferred,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_yes_wait",
+		.data		= &jc_sched_guard_yes_wait,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_yes_busy",
+		.data		= &jc_sched_guard_yes_busy,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_numa_seen",
+		.data		= &jc_sched_guard_numa_seen,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_numa_bad",
+		.data		= &jc_sched_guard_numa_bad,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_numa_vetoed",
+		.data		= &jc_sched_guard_numa_vetoed,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_bad_yes",
+		.data		= &jc_sched_guard_bad_yes,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_early_yes",
+		.data		= &jc_sched_guard_early_yes,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_vetoed",
+		.data		= &jc_sched_guard_vetoed,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= jc_guard_counter_handler,
+	},
+	{
+		.procname	= "jc_sched_guard_rq_perf",
+		.maxlen		= 0,
+		.mode		= 0444,
+		.proc_handler	= jc_guard_rq_perf_handler,
 	},
 	{
 		.procname	= "jc_sched_guard_hits",
@@ -7415,6 +8370,8 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 
         if (!jc_ret && jc_guard_mode)
             jc_ret = jc_sched_guard(p, env, jc_guard_mode);
+        else if (jc_ret && READ_ONCE(jc_sched_guard_approval))
+            jc_ret = jc_sched_guard_yes(p, env, READ_ONCE(jc_sched_guard_approval));
         return jc_ret;
     }
 #else
@@ -7452,6 +8409,11 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 #ifdef CONFIG_JC_SCHED_TEST
         ret = 1;
 #else
+#ifdef JC_SCHED_GUARD
+        if (READ_ONCE(jc_sched_guard_stock) && READ_ONCE(jc_sched_guard_approval))
+            return jc_sched_guard_yes(p, env, min(READ_ONCE(jc_sched_guard_stock),
+                                                  READ_ONCE(jc_sched_guard_approval)));
+#endif
         return 1;
 #endif
     }
@@ -7469,6 +8431,11 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	return ret;
 #else
 	schedstat_inc(p->se.statistics.nr_failed_migrations_hot);
+#ifdef JC_SCHED_GUARD
+    /* the stock balancer has refused: judge that with the loss account */
+    if (READ_ONCE(jc_sched_guard_stock) && READ_ONCE(jc_sched_guard_cost_us) > 0)
+        return jc_sched_guard(p, env, READ_ONCE(jc_sched_guard_stock));
+#endif
     return 0;
 #endif  // JC_SCHED_TEST
 
@@ -9711,6 +10678,9 @@ static void jc_rq_perf_update(struct rq *this_rq)
     } else {
         this_rq->perf_count_1 = -1;
     }
+#ifdef JC_SCHED_GUARD
+    __this_cpu_write(jc_rq_perf_stamp, sched_clock());
+#endif
 }
 #else
 static void jc_rq_perf_update(struct rq *this_rq) { }
